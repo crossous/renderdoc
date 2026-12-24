@@ -53,8 +53,14 @@ class WGLPlatform : public GLPlatform
   virtual bool PushChildContext(GLWindowingData existing, GLWindowingData newChild,
                                 GLWindowingData *saved)
   {
-    bool success = MakeContextCurrent(newChild);
     *saved = existing;
+    // wglMakeCurrent(dc, NULL) unbinds the caller and can report success. A clone's
+    // hidden window may also be gone if the thread that created it has exited.
+    if(!newChild.ctx || !newChild.DC || !IsWindow(newChild.wnd))
+      return false;
+
+    bool success = MakeContextCurrent(newChild);
+    DWORD err = success ? ERROR_SUCCESS : GetLastError();
     if(existing.ctx)
     {
       if(::IsWindow(existing.wnd))
@@ -68,6 +74,15 @@ class WGLPlatform : public GLPlatform
       }
     }
 
+    if(!success)
+    {
+      // A failed wglMakeCurrent also unbinds the previous context. Callers only pop on
+      // success, so restore the application context here before returning failure.
+      RDCWARN("Failed to bind temporary WGL context %p on DC %p (error %lu)", newChild.ctx,
+              newChild.DC, err);
+      if(existing.ctx)
+        PopChildContext(existing, newChild, *saved);
+    }
     return success;
   }
   virtual void PopChildContext(GLWindowingData existing, GLWindowingData newChild,
@@ -76,13 +91,13 @@ class WGLPlatform : public GLPlatform
     // if possible we want to use the existing DC so that we have a valid DC for further work (the
     // cloned one we're making is going to be destroyed). First try to rebind the existing as-is,
     // and only if that fails - e.g. due to a stale DC - use our cloned one to rebind the context
-    if(!MakeContextCurrent(existing))
-    {
-      MakeContextCurrent(saved);
-      // release the DC now, if we didn't use our own because theirs was invalid
-      if(saved.DC != newChild.DC)
-        ::ReleaseDC(saved.wnd, saved.DC);
-    }
+    if(!MakeContextCurrent(existing) && !MakeContextCurrent(saved))
+      RDCERR("Failed to restore WGL context %p on DC %p or %p (error %lu)", existing.ctx,
+             existing.DC, saved.DC, GetLastError());
+
+    // Balance GetDC on both paths, including the common case where the original DC worked.
+    if(existing.ctx && saved.DC && saved.DC != newChild.DC)
+      ::ReleaseDC(saved.wnd, saved.DC);
   }
   GLWindowingData CloneTemporaryContext(GLWindowingData share)
   {

@@ -592,6 +592,11 @@ bool GLResourceManager::Prepare_InitialState(GLResource res)
       m_Driver->m_ActiveContexts[Threading::GetCurrentID()] = oldContextData;
       m_Driver->m_Platform.PopChildContext(oldContextData, shareGroup->m_BackDoor, savedContext);
     }
+    else
+    {
+      // The owner thread can still fetch these contents when its context becomes current.
+      m_Driver->QueuePrepareInitialState(res);
+    }
   }
   else
   {
@@ -1858,6 +1863,13 @@ bool GLResourceManager::Serialise_InitialState(WriteSerialiser &ser, ResourceId 
   if(IsResourceTrackedForPersistency(res))
   {
     GLWindowingData oldContextData = m_Driver->m_ActiveContexts[Threading::GetCurrentID()];
+
+    // As in Prepare_InitialState, shared buffers and textures are already accessible on
+    // this context. Avoid switching away from it for every readback. The thread-local
+    // pair can still describe the last application context after it was unbound.
+    const ContextPair &ctx = m_Driver->GetCtx();
+    if(oldContextData.ctx && oldContextData.ctx == ctx.ctx && ctx.shareGroup == res.ContextShareGroup)
+      return Serialise_InitialState<WriteSerialiser>(ser, id, record, initial);
 
     GLWindowingData backdoor = ((ContextShareGroup *)res.ContextShareGroup)->m_BackDoor;
 

@@ -1132,21 +1132,15 @@ void WrappedOpenGL::DeleteContext(void *contextHandle)
     }
   }
 
-  bool canDelete = (existing.ctx == ctxdata.ctx);
-
   GLWindowingData savedContext;
+  const bool pushed =
+      !existing.ctx && m_Platform.CanFreshBindOnDeletion() && ctxdata.shareGroup &&
+      m_Platform.PushChildContext(existing, ctxdata.shareGroup->m_BackDoor, &savedContext);
+  const bool canDelete = (existing.ctx && existing.ctx == ctxdata.ctx) || pushed;
 
-  if(existing.ctx == NULL && m_Platform.CanFreshBindOnDeletion())
-  {
-    if(m_Platform.PushChildContext(existing, ctxdata.shareGroup->m_BackDoor, &savedContext))
-    {
-      canDelete = true;
-    }
-  }
-
-  GLenum err = glGetError();
   if(canDelete)
   {
+    glGetError();
     if(ctxdata.built && ctxdata.ready)
     {
       ctxdata.ArrayMS.Destroy();
@@ -1160,10 +1154,10 @@ void WrappedOpenGL::DeleteContext(void *contextHandle)
 
     if(ctxdata.m_ClientMemoryVBOs[0])
       glDeleteBuffers(ARRAY_COUNT(ctxdata.m_ClientMemoryVBOs), ctxdata.m_ClientMemoryVBOs);
-    err = glGetError();
+    glGetError();
     if(ctxdata.m_ClientMemoryIBO)
       glDeleteBuffers(1, &ctxdata.m_ClientMemoryIBO);
-    err = glGetError();
+    glGetError();
   }
   else
   {
@@ -1190,9 +1184,10 @@ void WrappedOpenGL::DeleteContext(void *contextHandle)
     }
   }
 
-  if(savedContext.ctx != NULL)
+  // A successful push here always saved an unbound thread. Leaving the temporary context
+  // current would prevent another thread from using it to read back the share group's data.
+  if(pushed)
   {
-    // restore the context
     m_Platform.PopChildContext(existing, ctxdata.shareGroup->m_BackDoor, savedContext);
   }
 
@@ -2246,37 +2241,49 @@ void WrappedOpenGL::SwapBuffers(WindowingSystem winSystem, void *windowHandle)
   if(RenderDoc::Inst().ShouldTriggerCapture(m_FrameCounter) && IsBackgroundCapturing(m_State))
   {
     RenderDoc::Inst().StartFrameCapture(devWnd);
+    if(!IsActiveCapturing(m_State))
+      return;
 
     m_AppControlledCapture = false;
     m_CapturedFrames.back().frameNumber = m_FrameCounter;
   }
 }
 
-GLWindowingData *WrappedOpenGL::MakeValidContextCurrent(GLWindowingData existing,
-                                                        GLWindowingData &newContext)
+// Capture API calls can arrive on a thread without a bound application context. Only
+// publish a temporary context after the platform has actually made it current.
+struct WrappedOpenGL::ScopedCaptureContext
 {
-  if(existing.ctx == NULL)
+  WrappedOpenGL &driver;
+  GLWindowingData existing, child, saved;
+  bool pushed = false;
+
+  explicit ScopedCaptureContext(WrappedOpenGL &d) : driver(d)
   {
-    if(m_LastContexts.empty())
-    {
-      RDCERR("No GL context exists - can't make current, will likely crash");
-      return NULL;
-    }
+    existing = driver.m_ActiveContexts[Threading::GetCurrentID()];
+    if(existing.ctx || driver.m_LastContexts.empty())
+      return;
 
-    // take the last context used
-    GLWindowingData ctx = m_LastContexts.back();
+    ContextShareGroup *group = driver.GetShareGroup(driver.m_LastContexts.back().ctx);
+    if(!group || !group->m_BackDoor.ctx)
+      return;
 
-    // and use the backdoor context on it
-    newContext = m_ContextData[ctx.ctx].shareGroup->m_BackDoor;
-
-    GLWindowingData *saved = new GLWindowingData;
-    m_ActiveContexts[Threading::GetCurrentID()] = newContext;
-    m_Platform.PushChildContext(existing, newContext, saved);
-    return saved;
+    child = group->m_BackDoor;
+    pushed = driver.m_Platform.PushChildContext(existing, child, &saved);
+    if(pushed)
+      driver.m_ActiveContexts[Threading::GetCurrentID()] = child;
   }
 
-  return NULL;
-}
+  ~ScopedCaptureContext()
+  {
+    if(pushed)
+    {
+      driver.m_Platform.PopChildContext(existing, child, saved);
+      driver.m_ActiveContexts[Threading::GetCurrentID()] = existing;
+    }
+  }
+
+  bool Valid() const { return existing.ctx || pushed; }
+};
 
 void WrappedOpenGL::StartFrameCapture(DeviceOwnedWindow devWnd)
 {
@@ -2289,6 +2296,13 @@ void WrappedOpenGL::StartFrameCapture(DeviceOwnedWindow devWnd)
 
   SCOPED_LOCK(glLock);
 
+  ScopedCaptureContext context(*this);
+  if(!context.Valid())
+  {
+    RDCERR("Cannot start capture without a current GL context");
+    return;
+  }
+
   m_State = CaptureState::ActiveCapturing;
 
   GetResourceManager()->ResetCaptureStartTime();
@@ -2298,10 +2312,6 @@ void WrappedOpenGL::StartFrameCapture(DeviceOwnedWindow devWnd)
   m_Failures = 0;
   m_FailedFrame = 0;
   m_FailedReason = CaptureSucceeded;
-
-  GLWindowingData existing = m_ActiveContexts[Threading::GetCurrentID()];
-  GLWindowingData newContext = existing;
-  GLWindowingData *pushChildSaved = MakeValidContextCurrent(existing, newContext);
 
   FrameDescription frame;
   frame.frameNumber = m_AppControlledCapture ? ~0U : m_FrameCounter;
@@ -2328,15 +2338,6 @@ void WrappedOpenGL::StartFrameCapture(DeviceOwnedWindow devWnd)
     Serialise_ContextConfiguration(ser, GetCtx().ctx);
     GetContextRecord()->AddChunk(scope.Get());
   }
-
-  // if we changed contexts above, pop back to where we were
-  if(pushChildSaved)
-  {
-    m_Platform.PopChildContext(existing, newContext, *pushChildSaved);
-    delete pushChildSaved;
-
-    m_ActiveContexts[Threading::GetCurrentID()] = existing;
-  }
 }
 
 bool WrappedOpenGL::EndFrameCapture(DeviceOwnedWindow devWnd)
@@ -2348,9 +2349,14 @@ bool WrappedOpenGL::EndFrameCapture(DeviceOwnedWindow devWnd)
 
   CaptureFailReason reason = CaptureSucceeded;
 
-  GLWindowingData existing = m_ActiveContexts[Threading::GetCurrentID()];
-  GLWindowingData newContext = existing;
-  GLWindowingData *pushChildSaved = MakeValidContextCurrent(existing, newContext);
+  ScopedCaptureContext context(*this);
+  if(!context.Valid())
+  {
+    RDCERR("Cannot finish capture without a current GL context");
+    DiscardFrameCapture(devWnd);
+    return false;
+  }
+  const GLWindowingData &existing = context.existing;
 
   if(HasSuccessfulCapture(reason))
   {
@@ -2531,15 +2537,6 @@ bool WrappedOpenGL::EndFrameCapture(DeviceOwnedWindow devWnd)
       record->FreeShadowStorage();
     }
 
-    // if we changed contexts above, pop back to where we were
-    if(pushChildSaved)
-    {
-      m_Platform.PopChildContext(existing, newContext, *pushChildSaved);
-      delete pushChildSaved;
-
-      m_ActiveContexts[Threading::GetCurrentID()] = existing;
-    }
-
     return true;
   }
   else
@@ -2630,15 +2627,6 @@ bool WrappedOpenGL::EndFrameCapture(DeviceOwnedWindow devWnd)
       }
     }
 
-    // if we changed contexts above, pop back to where we were
-    if(pushChildSaved)
-    {
-      m_Platform.PopChildContext(existing, newContext, *pushChildSaved);
-      delete pushChildSaved;
-
-      m_ActiveContexts[Threading::GetCurrentID()] = existing;
-    }
-
     return false;
   }
 }
@@ -2700,6 +2688,8 @@ void WrappedOpenGL::FirstFrame(void *ctx, void *wndHandle)
     // since we haven't associated the window we can't capture by window, so we have to capture just
     // on the device - the very next present to any window on this context will end the capture.
     RenderDoc::Inst().StartFrameCapture(DeviceOwnedWindow(ctx, NULL));
+    if(!IsActiveCapturing(m_State))
+      return;
 
     m_FirstFrameCapture = true;
     m_FirstFrameCaptureContext = ctx;
@@ -2869,6 +2859,7 @@ void WrappedOpenGL::CleanupResourceRecord(GLResourceRecord *record, bool freePar
 
 void WrappedOpenGL::CleanupCapture()
 {
+  m_QueuedInitialFetches.clear();
   m_SuccessfulCapture = true;
   m_FailureReason = CaptureSucceeded;
 
@@ -3259,6 +3250,9 @@ void WrappedOpenGL::FinishCapture()
 {
   m_State = CaptureState::BackgroundCapturing;
 
+  // A share group that wasn't used this frame may have deferred readbacks. Never
+  // carry those resource names into another frame, where they could have been reused.
+  m_QueuedInitialFetches.clear();
   m_DebugMessages.clear();
 
   // m_SuccessfulCapture = false;

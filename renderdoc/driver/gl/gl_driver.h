@@ -560,7 +560,7 @@ private:
   ContextData &GetCtxData();
   GLuint GetUniformProgram();
 
-  GLWindowingData *MakeValidContextCurrent(GLWindowingData existing, GLWindowingData &newContext);
+  struct ScopedCaptureContext;
 
   void ReplaceResource(ResourceId from, ResourceId to);
   void RemoveReplacement(ResourceId id);
