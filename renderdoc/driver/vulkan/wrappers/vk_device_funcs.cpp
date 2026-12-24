@@ -46,7 +46,7 @@ RDOC_CONFIG(bool, Vulkan_Debug_EnableGPUVA, false,
 // capture and replay, and the safer default is not to replay as if we were the original app but
 // with a slightly different workload. So instead we trample what the app reported and put in our
 // own info.
-static VkApplicationInfo renderdocAppInfo = {
+const static VkApplicationInfo renderdocAppInfo = {
     VK_STRUCTURE_TYPE_APPLICATION_INFO,
     NULL,
     "RenderDoc Capturing App",
@@ -199,7 +199,7 @@ static void StripUnwantedExtensions(rdcarray<rdcstr> &Extensions)
        ext == "VK_EXT_present_mode_fifo_latest_ready" || ext == "VK_EXT_surface_maintenance1" ||
        ext == "VK_EXT_swapchain_maintenance1" || ext == "VK_KHR_surface_maintenance1" ||
        ext == "VK_KHR_swapchain_maintenance1" || ext == "VK_EXT_hdr_metadata" ||
-       ext == "VK_KHR_get_display_properties2")
+       ext == "VK_KHR_get_display_properties2" || ext == "VK_EXT_present_timing")
       return true;
 
     // remove fullscreen exclusive extension
@@ -213,7 +213,7 @@ static void StripUnwantedExtensions(rdcarray<rdcstr> &Extensions)
     // this is debug only, nothing to capture, so nothing to replay
     if(ext == "VK_EXT_tooling_info" || ext == "VK_EXT_private_data" ||
        ext == "VK_EXT_validation_features" || ext == "VK_EXT_validation_cache" ||
-       ext == "VK_EXT_validation_flags")
+       ext == "VK_EXT_validation_flags" || ext == "VK_EXT_layer_settings")
       return true;
 
     // these are debug only and will be added (if supported) as optional
@@ -439,30 +439,33 @@ RDResult WrappedVulkan::Initialise(VkInitParams &params, uint64_t sectionVersion
   for(size_t i = 0; i < params.Extensions.size(); i++)
     extscstr[i] = params.Extensions[i].c_str();
 
+  VkApplicationInfo appinfo = renderdocAppInfo;
+
   VkInstanceCreateInfo instinfo = {
       VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
       instNext,
       0,
-      &renderdocAppInfo,
+      &appinfo,
       (uint32_t)params.Layers.size(),
       layerscstr,
       (uint32_t)params.Extensions.size(),
       extscstr,
   };
 
-  if(params.APIVersion >= VK_API_VERSION_1_0)
-    renderdocAppInfo.apiVersion = params.APIVersion;
+  // Always overwrite the apiVersion with the one from the capture
+  if(params.APIVersion > VK_API_VERSION_1_0)
+    appinfo.apiVersion = params.APIVersion;
 
-  m_EnabledExtensions.vulkanVersion = renderdocAppInfo.apiVersion;
+  m_EnabledExtensions.vulkanVersion = appinfo.apiVersion;
 
   if(!Vulkan_Debug_ReplaceAppInfo())
   {
-    // if we're not replacing the app info, set renderdocAppInfo's parameters to the ones from the
-    // capture
-    renderdocAppInfo.pEngineName = params.EngineName.c_str();
-    renderdocAppInfo.engineVersion = params.EngineVersion;
-    renderdocAppInfo.pApplicationName = params.AppName.c_str();
-    renderdocAppInfo.applicationVersion = params.AppVersion;
+    // if we're not replacing the app info, set the parameters to the ones from
+    // the capture
+    appinfo.pEngineName = params.EngineName.c_str();
+    appinfo.engineVersion = params.EngineVersion;
+    appinfo.pApplicationName = params.AppName.c_str();
+    appinfo.applicationVersion = params.AppVersion;
   }
 
   m_Instance = VK_NULL_HANDLE;
@@ -470,10 +473,11 @@ RDResult WrappedVulkan::Initialise(VkInitParams &params, uint64_t sectionVersion
   VkResult ret = GetInstanceDispatchTable(NULL)->CreateInstance(&instinfo, NULL, &m_Instance);
 
 #undef CheckExt
-#define CheckExt(name, ver)                                                                           \
-  if(!strcmp(instinfo.ppEnabledExtensionNames[i], "VK_" #name) || renderdocAppInfo.apiVersion >= ver) \
-  {                                                                                                   \
-    m_EnabledExtensions.ext_##name = true;                                                            \
+#define CheckExt(name, ver)                                       \
+  if(!strcmp(instinfo.ppEnabledExtensionNames[i], "VK_" #name) || \
+     m_EnabledExtensions.vulkanVersion >= ver)                    \
+  {                                                               \
+    m_EnabledExtensions.ext_##name = true;                        \
   }
 
   for(uint32_t i = 0; i < instinfo.enabledExtensionCount; i++)
@@ -802,19 +806,19 @@ VkResult WrappedVulkan::vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo
   bool brokenGetDeviceProcAddr = false;
 
   // override applicationInfo with RenderDoc's, but preserve apiVersion
+  VkApplicationInfo modifiedAppInfo = renderdocAppInfo;
+
   if(modifiedCreateInfo.pApplicationInfo)
   {
     if(modifiedCreateInfo.pApplicationInfo->pEngineName &&
        strlower(modifiedCreateInfo.pApplicationInfo->pEngineName) == "idtech")
       brokenGetDeviceProcAddr = true;
 
-    if(modifiedCreateInfo.pApplicationInfo->apiVersion >= VK_API_VERSION_1_0)
-      renderdocAppInfo.apiVersion = modifiedCreateInfo.pApplicationInfo->apiVersion;
+    if(modifiedCreateInfo.pApplicationInfo->apiVersion > VK_API_VERSION_1_0)
+      modifiedAppInfo.apiVersion = modifiedCreateInfo.pApplicationInfo->apiVersion;
 
     if(Vulkan_Debug_ReplaceAppInfo())
-    {
-      modifiedCreateInfo.pApplicationInfo = &renderdocAppInfo;
-    }
+      modifiedCreateInfo.pApplicationInfo = &modifiedAppInfo;
   }
 
   for(uint32_t i = 0; i < modifiedCreateInfo.enabledLayerCount; i++)
@@ -850,11 +854,9 @@ VkResult WrappedVulkan::vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo
 
   record->instDevInfo->brokenGetDeviceProcAddr = brokenGetDeviceProcAddr;
 
-  record->instDevInfo->vulkanVersion = VK_API_VERSION_1_0;
-
-  // whether or not we're using it, we updated the apiVersion in renderdocAppInfo
-  if(renderdocAppInfo.apiVersion > VK_API_VERSION_1_0)
-    record->instDevInfo->vulkanVersion = renderdocAppInfo.apiVersion;
+  // whether or not we're using it, we updated the apiVersion in modifiedAppInfo
+  if(modifiedAppInfo.apiVersion > VK_API_VERSION_1_0)
+    record->instDevInfo->vulkanVersion = modifiedAppInfo.apiVersion;
 
   std::set<rdcstr> availablePhysDeviceFunctions;
 
@@ -878,6 +880,21 @@ VkResult WrappedVulkan::vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo
       {
         availablePhysDeviceFunctions.insert(e.extensionName);
       }
+
+      for(uint32_t i = 0; i < modifiedCreateInfo.enabledLayerCount; i++)
+      {
+        ObjDisp(m_Instance)
+            ->EnumerateDeviceExtensionProperties(p, modifiedCreateInfo.ppEnabledLayerNames[i],
+                                                 &count, NULL);
+
+        exts.resize(count);
+        ObjDisp(m_Instance)->EnumerateDeviceExtensionProperties(p, NULL, &count, exts.data());
+
+        for(const VkExtensionProperties &e : exts)
+        {
+          availablePhysDeviceFunctions.insert(e.extensionName);
+        }
+      }
     }
     // we don't bother wrapping these, they're temporary handles
   }
@@ -894,6 +911,7 @@ VkResult WrappedVulkan::vkCreateInstance(const VkInstanceCreateInfo *pCreateInfo
     record->instDevInfo->ext_##name = true;                                                \
   }
   CheckInstanceExts();
+  CheckDeviceExts();
 #undef CheckExt
 #define CheckExt(name, ver)                                               \
   if(!strcmp(modifiedCreateInfo.ppEnabledExtensionNames[i], "VK_" #name)) \
@@ -1059,6 +1077,7 @@ void WrappedVulkan::Shutdown()
   m_Replay->DestroyResources();
 
   m_IndirectBuffer.Destroy();
+  m_IndirectBufferCB.Destroy();
 
   // destroy debug manager and any objects it created
   SAFE_DELETE(m_DebugManager);
@@ -1723,8 +1742,6 @@ bool WrappedVulkan::Serialise_vkCreateDevice(SerialiserType &ser, VkPhysicalDevi
     uint32_t physicalDeviceIndex = GetPhysicalDeviceIndexFromHandle(Unwrap(physicalDevice));
     physicalDevice = m_PhysicalDevices[physicalDeviceIndex];
 
-    RDCLOG("Creating replay device from physical device %u", physicalDeviceIndex);
-
     ObjDisp(physicalDevice)
         ->GetPhysicalDeviceProperties(Unwrap(physicalDevice), &m_PhysicalDeviceData.props);
 
@@ -1739,6 +1756,9 @@ bool WrappedVulkan::Serialise_vkCreateDevice(SerialiserType &ser, VkPhysicalDevi
 
     m_PhysicalDeviceData.driverInfo =
         VkDriverInfo(m_PhysicalDeviceData.props, m_PhysicalDeviceData.driverProps, true);
+
+    RDCLOG("Creating replay device from physical device at capture-time index %u (%s)",
+           physicalDeviceIndex, m_PhysicalDeviceData.props.deviceName);
 
     rdcarray<VkDeviceQueueGlobalPriorityCreateInfo *> queuePriorities;
 
@@ -2266,9 +2286,11 @@ bool WrappedVulkan::Serialise_vkCreateDevice(SerialiserType &ser, VkPhysicalDevi
         RemoveNextStruct(&createInfo, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_2_FEATURES_KHR);
     present_exts |= RemoveNextStruct(
         &createInfo, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_MODE_FIFO_LATEST_READY_FEATURES_KHR);
+    present_exts |=
+        RemoveNextStruct(&createInfo, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT);
     if(present_exts)
     {
-      RDCLOG("Removed VK_KHR_present_id/wait/latest_ready structs from vkCreateDevice pNext chain");
+      RDCLOG("Removed present-related structs from vkCreateDevice pNext chain");
     }
 
     VkPhysicalDeviceFeatures enabledFeatures = {0};
@@ -3548,6 +3570,22 @@ bool WrappedVulkan::Serialise_vkCreateDevice(SerialiserType &ser, VkPhysicalDevi
       }
       END_PHYS_EXT_CHECK();
 
+      BEGIN_PHYS_EXT_CHECK(
+          VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT,
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT);
+      {
+        CHECK_PHYS_EXT_FEATURE(rayTracingInvocationReorder);
+      }
+      END_PHYS_EXT_CHECK();
+
+      BEGIN_PHYS_EXT_CHECK(
+          VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV,
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV);
+      {
+        CHECK_PHYS_EXT_FEATURE(rayTracingInvocationReorder);
+      }
+      END_PHYS_EXT_CHECK();
+
       BEGIN_PHYS_EXT_CHECK(VkPhysicalDeviceMaintenance5Features,
                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES);
       {
@@ -3672,6 +3710,121 @@ bool WrappedVulkan::Serialise_vkCreateDevice(SerialiserType &ser, VkPhysicalDevi
       {
         CHECK_PHYS_EXT_FEATURE(multiviewPerViewViewports);
         m_MultiviewPerViewViewports |= ext->multiviewPerViewViewports != VK_FALSE;
+      }
+      END_PHYS_EXT_CHECK();
+
+      BEGIN_PHYS_EXT_CHECK(VkPhysicalDeviceCustomResolveFeaturesEXT,
+                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_RESOLVE_FEATURES_EXT);
+      {
+        CHECK_PHYS_EXT_FEATURE(customResolve);
+      }
+      END_PHYS_EXT_CHECK();
+
+      BEGIN_PHYS_EXT_CHECK(VkPhysicalDeviceDiagnosticsConfigFeaturesNV,
+                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DIAGNOSTICS_CONFIG_FEATURES_NV);
+      {
+        CHECK_PHYS_EXT_FEATURE(diagnosticsConfig);
+      }
+      END_PHYS_EXT_CHECK();
+
+      BEGIN_PHYS_EXT_CHECK(VkPhysicalDeviceDepthBiasControlFeaturesEXT,
+                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT);
+      {
+        CHECK_PHYS_EXT_FEATURE(depthBiasControl);
+        CHECK_PHYS_EXT_FEATURE(leastRepresentableValueForceUnormRepresentation);
+        CHECK_PHYS_EXT_FEATURE(floatRepresentation);
+        CHECK_PHYS_EXT_FEATURE(depthBiasExact);
+        m_DepthBiasControl = ext->depthBiasControl != VK_FALSE;
+      }
+      END_PHYS_EXT_CHECK();
+
+      BEGIN_PHYS_EXT_CHECK(VkPhysicalDeviceShaderConstantDataFeaturesKHR,
+                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CONSTANT_DATA_FEATURES_KHR);
+      {
+        CHECK_PHYS_EXT_FEATURE(shaderConstantData);
+      }
+      END_PHYS_EXT_CHECK();
+
+      BEGIN_PHYS_EXT_CHECK(VkPhysicalDeviceShaderAbortFeaturesKHR,
+                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ABORT_FEATURES_KHR);
+      {
+        CHECK_PHYS_EXT_FEATURE(shaderAbort);
+      }
+      END_PHYS_EXT_CHECK();
+
+      BEGIN_PHYS_EXT_CHECK(VkPhysicalDeviceShaderFmaFeaturesKHR,
+                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR);
+      {
+        CHECK_PHYS_EXT_FEATURE(shaderFmaFloat16);
+        CHECK_PHYS_EXT_FEATURE(shaderFmaFloat32);
+        CHECK_PHYS_EXT_FEATURE(shaderFmaFloat64);
+
+        if(ext->shaderFmaFloat16)
+          m_PreciseFMAMask |= 16;
+        if(ext->shaderFmaFloat32)
+          m_PreciseFMAMask |= 32;
+        if(ext->shaderFmaFloat64)
+          m_PreciseFMAMask |= 64;
+      }
+      END_PHYS_EXT_CHECK();
+
+      BEGIN_PHYS_EXT_CHECK(
+          VkPhysicalDeviceShaderSubgroupPartitionedFeaturesEXT,
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_PARTITIONED_FEATURES_EXT);
+      {
+        CHECK_PHYS_EXT_FEATURE(shaderSubgroupPartitioned);
+      }
+      END_PHYS_EXT_CHECK();
+
+      BEGIN_PHYS_EXT_CHECK(VkPhysicalDeviceShaderSplitBarrierFeaturesEXT,
+                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SPLIT_BARRIER_FEATURES_EXT);
+      {
+        CHECK_PHYS_EXT_FEATURE(shaderSplitBarrier);
+      }
+      END_PHYS_EXT_CHECK();
+
+      BEGIN_PHYS_EXT_CHECK(VkPhysicalDeviceShader64BitIndexingFeaturesEXT,
+                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_64_BIT_INDEXING_FEATURES_EXT);
+      {
+        CHECK_PHYS_EXT_FEATURE(shader64BitIndexing);
+      }
+      END_PHYS_EXT_CHECK();
+
+      BEGIN_PHYS_EXT_CHECK(VkPhysicalDeviceShaderTileImageFeaturesEXT,
+                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT);
+      {
+        CHECK_PHYS_EXT_FEATURE(shaderTileImageColorReadAccess);
+        CHECK_PHYS_EXT_FEATURE(shaderTileImageDepthReadAccess);
+        CHECK_PHYS_EXT_FEATURE(shaderTileImageStencilReadAccess);
+      }
+      END_PHYS_EXT_CHECK();
+
+      BEGIN_PHYS_EXT_CHECK(
+          VkPhysicalDeviceZeroInitializeDeviceMemoryFeaturesEXT,
+          VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_DEVICE_MEMORY_FEATURES_EXT);
+      {
+        CHECK_PHYS_EXT_FEATURE(zeroInitializeDeviceMemory);
+      }
+      END_PHYS_EXT_CHECK();
+
+      BEGIN_PHYS_EXT_CHECK(VkPhysicalDeviceImageSlicedViewOf3DFeaturesEXT,
+                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_SLICED_VIEW_OF_3D_FEATURES_EXT);
+      {
+        CHECK_PHYS_EXT_FEATURE(imageSlicedViewOf3D);
+      }
+      END_PHYS_EXT_CHECK();
+
+      BEGIN_PHYS_EXT_CHECK(VkPhysicalDeviceExtendedFlagsFeaturesKHR,
+                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_FLAGS_FEATURES_KHR);
+      {
+        CHECK_PHYS_EXT_FEATURE(extendedFlags);
+      }
+      END_PHYS_EXT_CHECK();
+
+      BEGIN_PHYS_EXT_CHECK(VkPhysicalDeviceDeviceAddressCommandsFeaturesKHR,
+                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_ADDRESS_COMMANDS_FEATURES_KHR);
+      {
+        CHECK_PHYS_EXT_FEATURE(deviceAddressCommands);
       }
       END_PHYS_EXT_CHECK();
     }

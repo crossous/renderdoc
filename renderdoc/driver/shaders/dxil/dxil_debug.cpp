@@ -539,7 +539,41 @@ static bool OperationFlushing(const Operation op, DXOp dxOpCode)
       case DXOp::NodeOutputIsValid:
       case DXOp::GetRemainingRecursionLevels:
       case DXOp::StartVertexLocation:
-      case DXOp::StartInstanceLocation: return false;
+      case DXOp::StartInstanceLocation:
+      case DXOp::AllocateRayQuery2:
+      case DXOp::HitObject_TraceRay:
+      case DXOp::HitObject_FromRayQuery:
+      case DXOp::HitObject_FromRayQueryWithAttrs:
+      case DXOp::HitObject_MakeMiss:
+      case DXOp::HitObject_MakeNop:
+      case DXOp::HitObject_Invoke:
+      case DXOp::MaybeReorderThread:
+      case DXOp::HitObject_IsMiss:
+      case DXOp::HitObject_IsHit:
+      case DXOp::HitObject_IsNop:
+      case DXOp::HitObject_RayFlags:
+      case DXOp::HitObject_RayTMin:
+      case DXOp::HitObject_RayTCurrent:
+      case DXOp::HitObject_WorldRayOrigin:
+      case DXOp::HitObject_WorldRayDirection:
+      case DXOp::HitObject_ObjectRayOrigin:
+      case DXOp::HitObject_ObjectRayDirection:
+      case DXOp::HitObject_ObjectToWorld3x4:
+      case DXOp::HitObject_WorldToObject3x4:
+      case DXOp::HitObject_GeometryIndex:
+      case DXOp::HitObject_InstanceIndex:
+      case DXOp::HitObject_InstanceID:
+      case DXOp::HitObject_PrimitiveIndex:
+      case DXOp::HitObject_HitKind:
+      case DXOp::HitObject_ShaderTableIndex:
+      case DXOp::HitObject_SetShaderTableIndex:
+      case DXOp::HitObject_LoadLocalRootTableConstant:
+      case DXOp::HitObject_Attributes:
+      case DXOp::RawBufferVectorLoad:
+      case DXOp::RawBufferVectorStore:
+      case DXOp::VectorReduceAnd:
+      case DXOp::VectorReduceOr:
+      case DXOp::FDot: return false;
       case DXOp::NumOpCodes:
         RDCERR("Unhandled DXOpCode %s in DXIL shader debugger", ToStr(dxOpCode).c_str());
         break;
@@ -2477,7 +2511,7 @@ bool ThreadState::ExecuteInstruction(const rdcarray<ThreadState> &workgroup)
             if(resRef)
             {
               const rdcarray<ShaderVariable> *list = NULL;
-              // a static known handle which should be in the global resources container
+              // try to find a static known handle which should be in the global resources container
               switch(resRef->resourceBase.resClass)
               {
                 case ResourceClass::CBuffer: list = &m_GlobalState.constantBlocks; break;
@@ -2490,7 +2524,7 @@ bool ThreadState::ExecuteInstruction(const rdcarray<ThreadState> &workgroup)
               };
               RDCASSERT(list);
 
-              rdcstr resName = Debugger::GetResourceBaseName(&m_Program, resRef);
+              rdcstr resName = Debugger::GetResourceBaseName(&m_Program, resRef->resourceBase);
 
               const rdcarray<ShaderVariable> &resources = *list;
               result.name.clear();
@@ -2504,6 +2538,11 @@ bool ThreadState::ExecuteInstruction(const rdcarray<ThreadState> &workgroup)
                   break;
                 }
               }
+              // arrayed SRV/UAV/Sampler resource : force dynamic lookup
+              if((resRef->resourceBase.resClass != ResourceClass::CBuffer) &&
+                 (resRef->resourceBase.regCount > 1))
+                result.name.clear();
+
               if(result.name.isEmpty())
               {
                 if((resRef->resourceBase.resClass == ResourceClass::SRV) ||
@@ -2519,11 +2558,23 @@ bool ThreadState::ExecuteInstruction(const rdcarray<ThreadState> &workgroup)
                     uint32_t arrayIndex = arg.value.u32v[0];
                     RDCASSERT(arrayIndex >= resRef->resourceBase.regBase);
                     arrayIndex -= resRef->resourceBase.regBase;
-                    bool isSRV = (resRef->resourceBase.resClass == ResourceClass::SRV);
-                    DescriptorCategory category = isSRV ? DescriptorCategory::ReadOnlyResource
-                                                        : DescriptorCategory::ReadWriteResource;
+                    DescriptorCategory category = DescriptorCategory::Unknown;
+                    if(resRef->resourceBase.resClass == ResourceClass::SRV)
+                    {
+                      category = DescriptorCategory::ReadOnlyResource;
+                      result.type = VarType::ReadOnlyResource;
+                    }
+                    else if(resRef->resourceBase.resClass == ResourceClass::UAV)
+                    {
+                      category = DescriptorCategory::ReadWriteResource;
+                      result.type = VarType::ReadWriteResource;
+                    }
+                    else if(resRef->resourceBase.resClass == ResourceClass::Sampler)
+                    {
+                      category = DescriptorCategory::Sampler;
+                      result.type = VarType::Sampler;
+                    }
                     result.SetBindIndex(ShaderBindIndex(category, resRef->resourceIndex, arrayIndex));
-                    result.type = isSRV ? VarType::ReadOnlyResource : VarType::ReadWriteResource;
                     // Default to unannotated handle
                     ClearAnnotatedHandle(result);
                   }
@@ -2535,8 +2586,11 @@ bool ThreadState::ExecuteInstruction(const rdcarray<ThreadState> &workgroup)
                 }
                 else
                 {
-                  RDCERR("Unknown resource handle %s class %s", resName.c_str(),
-                         ToStr(resRef->resourceBase.resClass).c_str());
+                  m_Debugger.AddDebugMessage(
+                      MessageCategory::Execution, MessageSeverity::High,
+                      MessageSource::RuntimeWarning,
+                      StringFormat::Fmt("Unknown resource handle %s class %s", resName.c_str(),
+                                        ToStr(resRef->resourceBase.resClass).c_str()));
                 }
               }
               else
@@ -2553,14 +2607,7 @@ bool ThreadState::ExecuteInstruction(const rdcarray<ThreadState> &workgroup)
                       RDCASSERT(GetShaderVariable(inst.args[resIndexArgId], opCode, dxOpCode, arg));
                       arrayIndex = arg.value.u32v[0];
                       RDCASSERT(arrayIndex >= resRef->resourceBase.regBase);
-                      if(arrayIndex >= resRef->resourceBase.regBase)
-                      {
-                        arrayIndex -= resRef->resourceBase.regBase;
-                        RDCASSERT(arrayIndex < result.members.size(), arrayIndex,
-                                  result.members.size());
-                        if(arrayIndex < result.members.size())
-                          RDCASSERT(!result.members[arrayIndex].members.empty());
-                      }
+                      arrayIndex -= resRef->resourceBase.regBase;
                     }
                     else
                     {
@@ -2595,7 +2642,7 @@ bool ThreadState::ExecuteInstruction(const rdcarray<ThreadState> &workgroup)
                   auto it = m_GlobalState.constantBlocksDatas.find(constantBlockRef);
                   if(it != m_GlobalState.constantBlocksDatas.end())
                   {
-                    const bytebuf &cbufferData = it->second;
+                    const bytebuf &cbufferData = it->second.bufferData;
                     if(cbufferData.size() != 0)
                     {
                       size_t offset = 0;
@@ -2612,12 +2659,19 @@ bool ThreadState::ExecuteInstruction(const rdcarray<ThreadState> &workgroup)
                     }
                     else
                     {
-                      RDCERR("No data for constant block %s", result.name.c_str());
+                      m_Debugger.AddDebugMessage(
+                          MessageCategory::Execution, MessageSeverity::High,
+                          MessageSource::RuntimeWarning,
+                          StringFormat::Fmt("cbuffer data is empty %s", resultSSAName.c_str()));
                     }
                   }
                   else
                   {
-                    RDCERR("Can't find the data for constant block %s", result.name.c_str());
+                    m_Debugger.AddDebugMessage(
+                        MessageCategory::Execution, MessageSeverity::High,
+                        MessageSource::RuntimeWarning,
+                        StringFormat::Fmt("Failed to find data for cbuffer %s",
+                                          resultSSAName.c_str()));
                   }
                   result = cbufferVar;
                 }
@@ -2625,7 +2679,9 @@ bool ThreadState::ExecuteInstruction(const rdcarray<ThreadState> &workgroup)
             }
             else
             {
-              RDCERR("Unknown Base Resource for %s", resultSSAName.c_str());
+              m_Debugger.AddDebugMessage(
+                  MessageCategory::Execution, MessageSeverity::High, MessageSource::RuntimeWarning,
+                  StringFormat::Fmt("Unknown Resource %s", resultSSAName.c_str()));
             }
             result.name = resultSSAName;
             break;
@@ -2681,9 +2737,9 @@ bool ThreadState::ExecuteInstruction(const rdcarray<ThreadState> &workgroup)
                 auto it = m_GlobalState.constantBlocksDatas.find(constantBlockRef);
                 if(it != m_GlobalState.constantBlocksDatas.end())
                 {
-                  const bytebuf &cbufferData = it->second;
-                  const uint32_t bufferSize = (uint32_t)cbufferData.size();
-                  const uint32_t maxIndex = AlignUp16(bufferSize) / 16;
+                  const bytebuf &cbufferData = it->second.bufferData;
+                  const uint32_t dataSize = (uint32_t)(it->second.byteSize);
+                  const uint32_t maxIndex = AlignUp16(dataSize) / 16;
                   RDCASSERTMSG("Out of bounds cbuffer load", regIndex < maxIndex, regIndex, maxIndex);
                   if(regIndex < maxIndex)
                   {
@@ -2691,20 +2747,24 @@ bool ThreadState::ExecuteInstruction(const rdcarray<ThreadState> &workgroup)
                     const uint32_t byteWidth = 4;
                     const byte *base = cbufferData.data() + dataOffset;
                     const uint32_t *data = (const uint32_t *)base;
-                    const uint32_t numComps = RDCMIN(4U, (bufferSize - dataOffset) / byteWidth);
+                    const uint32_t numComps = RDCMIN(4U, (dataSize - dataOffset) / byteWidth);
                     for(uint32_t c = 0; c < numComps; c++)
                       result.value.u32v[c] = data[c];
                   }
                 }
                 else
                 {
-                  RDCERR("Failed to find data for constant block data for %s",
-                         handleVar.name.c_str());
+                  m_Debugger.AddDebugMessage(MessageCategory::Execution, MessageSeverity::High,
+                                             MessageSource::RuntimeWarning,
+                                             StringFormat::Fmt("Failed to find data for cbuffer %s",
+                                                               handleVar.name.c_str()));
                 }
               }
               else
               {
-                RDCERR("Failed to find data for cbuffer %s", handleVar.name.c_str());
+                m_Debugger.AddDebugMessage(
+                    MessageCategory::Execution, MessageSeverity::High, MessageSource::RuntimeWarning,
+                    StringFormat::Fmt("Failed to find cbuffer %s", handleVar.name.c_str()));
               }
             }
 
@@ -4971,7 +5031,7 @@ bool ThreadState::ExecuteInstruction(const rdcarray<ThreadState> &workgroup)
           case DXOp::TextureGatherRaw:
             // Gather raw elements from 4 texels with no type conversions (SRV type is constrained)
 
-          // SM 6.8 : when SM6.8 is supporting by RenderDoc
+          // SM 6.8
           case DXOp::StartVertexLocation:
             // SV_BaseVertexLocation
             // BaseVertexLocation from DrawIndexedInstanced or StartVertexLocation from DrawInstanced
@@ -4980,6 +5040,10 @@ bool ThreadState::ExecuteInstruction(const rdcarray<ThreadState> &workgroup)
             // StartInstanceLocation from Draw*Instanced
           case DXOp::BarrierByMemoryType:
           case DXOp::BarrierByMemoryHandle:
+
+          // SM 6.9 - could be used with normal vectors
+          case DXOp::RawBufferVectorLoad:
+          case DXOp::RawBufferVectorStore:
 
           // No plans to implement
 
@@ -5007,6 +5071,11 @@ bool ThreadState::ExecuteInstruction(const rdcarray<ThreadState> &workgroup)
           case DXOp::TempRegStore:
           case DXOp::MinPrecXRegLoad:
           case DXOp::MinPrecXRegStore:
+
+          // long vectors
+          case DXOp::VectorReduceAnd:
+          case DXOp::VectorReduceOr:
+          case DXOp::FDot:
 
           // Mesh Shaders
           case DXOp::SetMeshOutputCounts:
@@ -5101,6 +5170,35 @@ bool ThreadState::ExecuteInstruction(const rdcarray<ThreadState> &workgroup)
           case DXOp::RayQuery_CandidateInstanceContributionToHitGroupIndex:
           case DXOp::RayQuery_CommittedInstanceContributionToHitGroupIndex:
           case DXOp::GeometryIndex:
+          case DXOp::AllocateRayQuery2:
+          case DXOp::HitObject_TraceRay:
+          case DXOp::HitObject_FromRayQuery:
+          case DXOp::HitObject_FromRayQueryWithAttrs:
+          case DXOp::HitObject_MakeMiss:
+          case DXOp::HitObject_MakeNop:
+          case DXOp::HitObject_Invoke:
+          case DXOp::MaybeReorderThread:
+          case DXOp::HitObject_IsMiss:
+          case DXOp::HitObject_IsHit:
+          case DXOp::HitObject_IsNop:
+          case DXOp::HitObject_RayFlags:
+          case DXOp::HitObject_RayTMin:
+          case DXOp::HitObject_RayTCurrent:
+          case DXOp::HitObject_WorldRayOrigin:
+          case DXOp::HitObject_WorldRayDirection:
+          case DXOp::HitObject_ObjectRayOrigin:
+          case DXOp::HitObject_ObjectRayDirection:
+          case DXOp::HitObject_ObjectToWorld3x4:
+          case DXOp::HitObject_WorldToObject3x4:
+          case DXOp::HitObject_GeometryIndex:
+          case DXOp::HitObject_InstanceIndex:
+          case DXOp::HitObject_InstanceID:
+          case DXOp::HitObject_PrimitiveIndex:
+          case DXOp::HitObject_HitKind:
+          case DXOp::HitObject_ShaderTableIndex:
+          case DXOp::HitObject_SetShaderTableIndex:
+          case DXOp::HitObject_LoadLocalRootTableConstant:
+          case DXOp::HitObject_Attributes:
 
           // Workgraphs
           case DXOp::AllocateNodeOutputRecords:
@@ -5341,7 +5439,6 @@ bool ThreadState::ExecuteInstruction(const rdcarray<ThreadState> &workgroup)
       result.type = baseType;
       result.rows = (uint8_t)countElems;
 
-      RDCASSERT(offset + size <= allocation.size);
       if(offset + size <= allocation.size)
       {
         memory += offset;
@@ -5355,7 +5452,10 @@ bool ThreadState::ExecuteInstruction(const rdcarray<ThreadState> &workgroup)
       }
       else
       {
-        RDCERR("Invalid GEP offset %u size %u for allocation size %u", offset, size, allocation.size);
+        m_Debugger.AddDebugMessage(
+            MessageCategory::Execution, MessageSeverity::High, MessageSource::RuntimeWarning,
+            StringFormat::Fmt("Pointer %s invalid offset %u size %u for allocation size %u GSM %d",
+                              result.name.c_str(), offset, size, allocation.size, allocation.gsm));
       }
       break;
     }
@@ -6214,6 +6314,7 @@ bool ThreadState::ExecuteInstruction(const rdcarray<ThreadState> &workgroup)
     }
     case Operation::CompareExchange:
     {
+      SCOPED_LOCK(m_Debugger.GetAtomicMemoryLock());
       OperationAtomic(inst, opCode, dxOpCode, resultId, result);
       break;
     }
@@ -7830,11 +7931,11 @@ Debugger::DebugInfo::~DebugInfo()
 
 // static helper function
 rdcstr Debugger::GetResourceBaseName(const DXIL::Program *program,
-                                     const DXIL::ResourceReference *resRef)
+                                     const DXIL::EntryPointInterface::ResourceBase &resourceBase)
 {
-  rdcstr resName = resRef->resourceBase.name;
+  rdcstr resName = resourceBase.name;
   // Special case for cbuffer arrays
-  if((resRef->resourceBase.resClass == ResourceClass::CBuffer) && (resRef->resourceBase.regCount > 1))
+  if((resourceBase.resClass == ResourceClass::CBuffer) && (resourceBase.regCount > 1))
   {
     // Remove any array suffix that might have been appended to the resource name
     int offs = resName.find('[');
@@ -7851,17 +7952,34 @@ rdcstr Debugger::GetResourceReferenceName(const DXIL::Program *program,
   RDCASSERT(program);
   for(const ResourceReference &resRef : program->m_ResourceReferences)
   {
-    if(resRef.resourceBase.resClass != resClass)
-      continue;
-    if(resRef.resourceBase.space != slot.registerSpace)
-      continue;
-    if(resRef.resourceBase.regBase > slot.shaderRegister)
-      continue;
-    if(resRef.resourceBase.regBase + resRef.resourceBase.regCount <= slot.shaderRegister)
+    const EntryPointInterface::ResourceBase &resBase = resRef.resourceBase;
+    if(resBase.resClass != resClass)
       continue;
 
-    return GetResourceBaseName(program, &resRef);
+    if(resBase.MatchesBinding(slot.shaderRegister, slot.shaderRegister, slot.registerSpace))
+      return GetResourceBaseName(program, resBase);
   }
+
+  const EntryPointInterface *entryPointIf = program->GetEntryPointInterface();
+  const rdcarray<EntryPointInterface::ResourceBase> *resList = NULL;
+  if(resClass == ResourceClass::CBuffer)
+    resList = &entryPointIf->cbuffers;
+  else if(resClass == ResourceClass::SRV)
+    resList = &entryPointIf->srvs;
+  else if(resClass == ResourceClass::UAV)
+    resList = &entryPointIf->uavs;
+  else if(resClass == ResourceClass::Sampler)
+    resList = &entryPointIf->samplers;
+
+  if(resList)
+  {
+    for(const EntryPointInterface::ResourceBase &resBase : *resList)
+    {
+      if(resBase.MatchesBinding(slot.shaderRegister, slot.shaderRegister, slot.registerSpace))
+        return GetResourceBaseName(program, resBase);
+    }
+  }
+
   RDCERR("Failed to find DXIL %s Resource Space %d Register %d", ToStr(resClass).c_str(),
          slot.registerSpace, slot.shaderRegister);
   return "UNKNOWN_RESOURCE_HANDLE";
@@ -7890,10 +8008,11 @@ ScopedDebugData *Debugger::FindScopedDebugData(const DXIL::Metadata *md) const
 
 const DXIL::Metadata *Debugger::GetMDScope(const DXIL::Metadata *scopeMD) const
 {
-  // Iterate upwards to find DIFile, DISubprogram or DILexicalBlock scope
+  // Iterate upwards to find DIFile, DISubprogram, DILexicalBlock or DILexicalBlockFile scope
   while(scopeMD && (scopeMD->dwarf->type != DIBase::File) &&
         (scopeMD->dwarf->type != DIBase::Subprogram) &&
-        (scopeMD->dwarf->type != DIBase::LexicalBlock))
+        (scopeMD->dwarf->type != DIBase::LexicalBlock) &&
+        (scopeMD->dwarf->type != DIBase::LexicalBlockFile))
     scopeMD = m_Program->GetDebugScopeParent(scopeMD->dwarf);
 
   return scopeMD;
@@ -9226,9 +9345,6 @@ ShaderDebugTrace *Debugger::BeginDebug(DebugAPIWrapper *apiWrapper, uint32_t eve
     for(uint32_t i = 0; i < list.resources.size(); i++)
     {
       const ShaderResource &res = list.resources[i];
-      // Ignore arrays the debugger execution will mark specific array elements used
-      if(res.bindArraySize > 1)
-        continue;
 
       // Fetch the resource name
       BindingSlot slot(res.fixedBindNumber, res.fixedBindSetOrSpace);
@@ -9285,6 +9401,8 @@ ShaderDebugTrace *Debugger::BeginDebug(DebugAPIWrapper *apiWrapper, uint32_t eve
     ref.type = DebugVariableType::Sampler;
     ref.name = shaderVar.name;
     sourceVar.variables.push_back(ref);
+
+    ret->sourceVars.push_back(sourceVar);
   }
 
   m_LiveGlobals.resize(maxSSAId);
@@ -9646,6 +9764,10 @@ ShaderDebugTrace *Debugger::BeginDebug(DebugAPIWrapper *apiWrapper, uint32_t eve
               else if(dwarf->type == DIBase::LexicalBlock)
               {
                 scopeMD = dwarf->As<DILexicalBlock>()->scope;
+              }
+              else if(dwarf->type == DIBase::LexicalBlockFile)
+              {
+                scopeMD = dwarf->As<DILexicalBlockFile>()->scope;
               }
               else if(dwarf->type == DIBase::File)
               {
@@ -10264,6 +10386,7 @@ rdcarray<ShaderDebugState> Debugger::ContinueDebug()
 
     do
     {
+      ProcessQueuedDebugMessages();
       ProcessQueuedDeviceThreadSteps();
       // Convert the simulation threads queued operations into pending operations i.e. GPU commands
       ProcessQueuedOps();
@@ -10465,11 +10588,6 @@ bool Debugger::TypedResourceStore(DXIL::ResourceClass resClass, const BindingSlo
     DXIL_DEBUG_RDCASSERT(m_ApiWrapper->IsUAVCached(slot));
     return m_ApiWrapper->TypedUAVStore(slot, fmt, dataOffset, value);
   }
-  else if(resClass == DXIL::ResourceClass::SRV)
-  {
-    DXIL_DEBUG_RDCASSERT(m_ApiWrapper->IsSRVCached(slot));
-    return m_ApiWrapper->TypedSRVStore(slot, fmt, dataOffset, value);
-  }
   RDCERR("Unexpected resource class %s", ToStr(resClass).c_str());
   return false;
 }
@@ -10511,7 +10629,7 @@ DeviceOpResult Debugger::GetResourceInfo(DXIL::ResourceClass resClass,
                                          const DXDebug::BindingSlot &slot, uint32_t mipLevel,
                                          ShaderVariable &result) const
 {
-  if(!IsDeviceThread() && !m_ApiWrapper->IsResourceInfoCached(slot, mipLevel))
+  if(!IsDeviceThread() && !m_ApiWrapper->IsResourceInfoCached(resClass, slot, mipLevel))
     return DeviceOpResult::NeedsDevice;
 
   result = m_ApiWrapper->GetResourceInfo(resClass, slot, mipLevel);
@@ -10890,6 +11008,25 @@ void Debugger::SimulationJobHelper()
       }
     }
   };
+}
+
+// Must be called from the replay manager thread (the debugger thread)
+void Debugger::ProcessQueuedDebugMessages()
+{
+  rdcarray<DebugMessage> msgs;
+  {
+    SCOPED_LOCK(m_QueuedDebugMessagesLock);
+    m_QueuedDebugMessages.swap(msgs);
+  }
+  for(const DebugMessage &dbgMsg : msgs)
+    m_ApiWrapper->AddDebugMessage(dbgMsg.cat, dbgMsg.sev, dbgMsg.src, dbgMsg.desc);
+}
+
+// Called from any thread
+void Debugger::AddDebugMessage(MessageCategory c, MessageSeverity sv, MessageSource src, rdcstr d) const
+{
+  SCOPED_LOCK(m_QueuedDebugMessagesLock);
+  m_QueuedDebugMessages.push_back({c, sv, src, d});
 }
 
 };    // namespace DXILDebug

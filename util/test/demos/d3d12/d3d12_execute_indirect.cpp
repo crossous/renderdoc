@@ -252,6 +252,20 @@ void main(uint3 gid : SV_GroupID)
 
 )EOSHADER";
 
+  float sqSize;
+  Vec2f viewXY;
+
+  void NextTest()
+  {
+    viewXY.x += sqSize;
+
+    if(viewXY.x + sqSize >= (float)screenWidth)
+    {
+      viewXY.x = 0.0f;
+      viewXY.y += sqSize;
+    }
+  }
+
   int main()
   {
     // initialise, create window, create device, etc
@@ -274,27 +288,49 @@ void main(uint3 gid : SV_GroupID)
       Vec4f col;
     };
 
-    const A2V tri[9] = {
+    const A2V tri[3] = {
         {Vec4f(-0.5f, -0.5f, 0.0f), Vec4f(0.0f, 1.0f, 0.0f, 1.0f)},
         {Vec4f(0.0f, 0.5f, 0.0f), Vec4f(0.0f, 1.0f, 0.0f, 1.0f)},
         {Vec4f(0.5f, -0.5f, 0.0f), Vec4f(0.0f, 1.0f, 0.0f, 1.0f)},
     };
 
+    A2V tris[6 * 3];
+
+    for(int t = 0; t < 6; t++)
+    {
+      float r = 1.0f;
+      float x = (float(t) / 6.0f) * 350.0f;
+      float ang0 = x * (3.141592654f / 180.0f);
+      float ang1 = (x + 45.0f) * (3.141592654f / 180.0f);
+
+      tris[t * 3 + 0].pos = Vec4f(0.0f, 0.0f);
+      tris[t * 3 + 0].col = Vec4f(x / 300.0f, 1.0f, 0.0f, 1.0f);
+      tris[t * 3 + 1].pos = Vec4f(r * sinf(ang0), r * cosf(ang0));
+      tris[t * 3 + 1].col = Vec4f(x / 300.0f, 1.0f, 0.0f, 1.0f);
+      tris[t * 3 + 2].pos = Vec4f(r * sinf(ang1), r * cosf(ang1));
+      tris[t * 3 + 2].col = Vec4f(x / 300.0f, 1.0f, 0.0f, 1.0f);
+    }
+
     float checkdata[1024] = {};
     checkdata[64 + 7] = 1.234f;
 
-    ID3D12ResourcePtr vb = MakeBuffer().Data(tri);
+    ID3D12ResourcePtr vb = MakeBuffer().Data(tris);
+    ID3D12ResourcePtr trivb = MakeBuffer().Data(tri);
     ID3D12ResourcePtr cbv = MakeBuffer().Data(checkdata);
     ID3D12ResourcePtr srv = MakeBuffer().Data(checkdata);
     ID3D12ResourcePtr uav = MakeBuffer().UAV().Data(checkdata);
 
-    ID3D12RootSignaturePtr patchsig = MakeSig(
-        {cbvParam(D3D12_SHADER_VISIBILITY_VERTEX, 0, 0),
-         srvParam(D3D12_SHADER_VISIBILITY_VERTEX, 0, 0),
-         uavParam(D3D12_SHADER_VISIBILITY_VERTEX, 0, 0),
-         constParam(D3D12_SHADER_VISIBILITY_VERTEX, 0, 1, 4),
-         constParam(D3D12_SHADER_VISIBILITY_VERTEX, 1, 1, 1),
-         tableParam(D3D12_SHADER_VISIBILITY_ALL, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0, 1, 2, 0)});
+    // RWStructuredBuffer<float> uavarray[2] : register(u1);
+    MakeUAV(uav).StructureStride(4).CreateGPU(0);
+
+    ID3D12RootSignaturePtr patchsig = MakeSig({
+        cbvParam(D3D12_SHADER_VISIBILITY_VERTEX, 0, 0), srvParam(D3D12_SHADER_VISIBILITY_VERTEX, 0, 0),
+        uavParam(D3D12_SHADER_VISIBILITY_VERTEX, 0, 0),    // uavtest:u0
+        constParam(D3D12_SHADER_VISIBILITY_VERTEX, 0, 1, 4),
+        constParam(D3D12_SHADER_VISIBILITY_VERTEX, 1, 1, 1),
+        tableParam(D3D12_SHADER_VISIBILITY_ALL, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0, 1, 2,
+                   0)    // uvarray[2]:u1
+    });
 
     ID3D12CommandSignaturePtr patchArgSig =
         MakeCommandSig(patchsig, {vbArg(0), cbvArg(0), srvArg(1), uavArg(2), constArg(3, 0, 1),
@@ -311,7 +347,7 @@ void main(uint3 gid : SV_GroupID)
       D3D12_DRAW_ARGUMENTS draw;
     } patchargs;
 
-    patchargs.vb.BufferLocation = vb->GetGPUVirtualAddress();
+    patchargs.vb.BufferLocation = trivb->GetGPUVirtualAddress();
     patchargs.vb.SizeInBytes = sizeof(tri);
     patchargs.vb.StrideInBytes = sizeof(A2V);
     patchargs.cbv = cbv->GetGPUVirtualAddress() + 256;
@@ -340,6 +376,7 @@ void main(uint3 gid : SV_GroupID)
     ptr += sizeof(float);
     memcpy(ptr, &patchargs.constData2, sizeof(float));
     ptr += sizeof(float);
+    size_t drawoffset = (size_t)ptr - (size_t)patchArgsData.data();
     memcpy(ptr, &patchargs.draw, sizeof(D3D12_DRAW_ARGUMENTS));
     ptr += sizeof(D3D12_DRAW_ARGUMENTS);
 
@@ -360,12 +397,12 @@ void main(uint3 gid : SV_GroupID)
     } patchargs2;
 
     patchargs2.vb.BufferLocation = vb->GetGPUVirtualAddress();
-    patchargs2.vb.SizeInBytes = sizeof(tri);
+    patchargs2.vb.SizeInBytes = sizeof(tris);
     patchargs2.vb.StrideInBytes = sizeof(A2V);
     patchargs2.draw.VertexCountPerInstance = 3;
     patchargs2.draw.InstanceCount = 1;
     patchargs2.draw.StartInstanceLocation = 0;
-    patchargs2.draw.StartVertexLocation = 0;
+    patchargs2.draw.StartVertexLocation = 3;
 
     std::vector<char> patchArgsData2;
     patchArgsData2.resize(sizeof(PatchArgs2));
@@ -382,24 +419,28 @@ void main(uint3 gid : SV_GroupID)
     ID3D12PipelineStatePtr patchpso2 =
         MakePSO().RootSig(patchsig).InputLayout(layout).VS(vsblob).PS(psblob);
 
-    struct PatchArgs3
+    D3D12_DRAW_ARGUMENTS singleDraw;
+    singleDraw.VertexCountPerInstance = 3;
+    singleDraw.InstanceCount = 1024;
+    singleDraw.StartInstanceLocation = 0;
+    singleDraw.StartVertexLocation = 6;
+
+    ID3D12ResourcePtr patchArgBuf3 = MakeBuffer().Upload().Size(sizeof(singleDraw)).Data(&singleDraw);
+
+    const uint32_t maxCountDraws = 1024;
+    D3D12_DRAW_ARGUMENTS countSingleDraws[maxCountDraws];
+    for(uint32_t i = 0; i < maxCountDraws; ++i)
     {
-      D3D12_DRAW_ARGUMENTS draw;
-    } patchargs3;
+      countSingleDraws[i].VertexCountPerInstance = 3;
+      countSingleDraws[i].InstanceCount = std::min(12U, i + 1);
+      countSingleDraws[i].StartInstanceLocation = 0;
+      countSingleDraws[i].StartVertexLocation = (9 + (i * 3)) % 18;
+    }
+    ID3D12ResourcePtr countSingleDrawsArgBuf =
+        MakeBuffer().Size(sizeof(countSingleDraws)).Data(&countSingleDraws);
 
-    patchargs3.draw.VertexCountPerInstance = 3;
-    patchargs3.draw.InstanceCount = 1024;
-    patchargs3.draw.StartInstanceLocation = 0;
-    patchargs3.draw.StartVertexLocation = 0;
-
-    std::vector<char> patchArgsData3;
-    patchArgsData3.resize(sizeof(PatchArgs3));
-
-    char *ptr3 = patchArgsData3.data();
-    patchArgsData3.resize(sizeof(PatchArgs3));
-    memcpy(ptr3, &patchargs3.draw, sizeof(D3D12_DRAW_ARGUMENTS));
-    ID3D12ResourcePtr patchArgBuf3 =
-        MakeBuffer().Upload().Size((UINT)patchArgsData3.size()).Data(patchArgsData3.data());
+    uint32_t counts[] = {0, 256, 7, 11};
+    ID3D12ResourcePtr countBuf = MakeBuffer().Data(counts);
 
     ID3D12PipelineStatePtr patchpso3 =
         MakePSO().RootSig(patchsig).InputLayout(layout).VS(vsblob).PS(psblob);
@@ -416,19 +457,21 @@ void main(uint3 gid : SV_GroupID)
 
     ID3D12ResourcePtr compuav = MakeBuffer().UAV().Size(1024 * 1024 * 4);
 
+    // RWStructuredBuffer<flot4> bufout : register(u0);
+    MakeUAV(compuav).StructureStride(16).NumElements(4096).CreateGPU(100);
+
+    // RWByteAddressBuffer customvbargs : register(u1);
     MakeUAV(compuav)
         .Format(DXGI_FORMAT_R32G32B32A32_UINT)
         .FirstElement(4096)
         .NumElements(256000)
-        .CreateGPU(1);
-
-    MakeUAV(compuav).Format(DXGI_FORMAT_R32_FLOAT).FirstElement(0).NumElements(1024).CreateGPU(2);
-
-    MakeUAV(compuav).Format(DXGI_FORMAT_R32_FLOAT).FirstElement(1024).NumElements(1024).CreateGPU(3);
+        .CreateGPU(128);
 
     ID3D12RootSignaturePtr compsig = MakeSig({
-        tableParam(D3D12_SHADER_VISIBILITY_ALL, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0, 0, 1, 0),
-        tableParam(D3D12_SHADER_VISIBILITY_ALL, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0, 1, 1, 1),
+        tableParam(D3D12_SHADER_VISIBILITY_ALL, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0, 0, 1,
+                   100),    // bufout:u0
+        tableParam(D3D12_SHADER_VISIBILITY_ALL, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 0, 1, 1,
+                   128),    // customvbargs:u1
     });
 
     ID3DBlobPtr csblob = Compile(comp, "main", "cs_5_0");
@@ -446,6 +489,17 @@ void main(uint3 gid : SV_GroupID)
     for(uint32_t i = 0; i < countDrawsInFullBuffer; ++i)
     {
       memcpy(fullargsPtr, patchArgsData.data(), patchArgsDataSize);
+      D3D12_VERTEX_BUFFER_VIEW view;
+      view.BufferLocation = vb->GetGPUVirtualAddress();
+      view.SizeInBytes = sizeof(tris);
+      view.StrideInBytes = sizeof(A2V);
+      memcpy(fullargsPtr, &view, sizeof(D3D12_VERTEX_BUFFER_VIEW));
+      D3D12_DRAW_ARGUMENTS draw;
+      draw.VertexCountPerInstance = 3;
+      draw.InstanceCount = 1;
+      draw.StartInstanceLocation = 0;
+      draw.StartVertexLocation = (9 + i * 3) % 18;
+      memcpy(fullargsPtr + drawoffset, &draw, sizeof(D3D12_DRAW_ARGUMENTS));
       fullargsPtr += patchArgsDataSize;
     }
 
@@ -469,8 +523,13 @@ void main(uint3 gid : SV_GroupID)
 
     float baseConstData[4] = {10.0f, 9.0f, 8.0f, 7.0f};
 
+    sqSize = float(screenHeight) / 4.0f;
+
     while(Running())
     {
+      viewXY.x = 0.0f;
+      viewXY.y = 0.0f;
+
       std::vector<ID3D12GraphicsCommandListPtr> cmds;
 
       ID3D12GraphicsCommandListPtr cmd = GetCommandBuffer();
@@ -481,20 +540,19 @@ void main(uint3 gid : SV_GroupID)
 
       uint32_t zero[4] = {};
       cmd->ClearUnorderedAccessViewUint(
-          MakeUAV(compuav).Format(DXGI_FORMAT_R32G32B32A32_UINT).CreateGPU(0),
-          MakeUAV(compuav).Format(DXGI_FORMAT_R32G32B32A32_UINT).CreateClearCPU(0), compuav, zero,
-          0, NULL);
+          MakeUAV(compuav).Format(DXGI_FORMAT_R32G32B32A32_UINT).CreateGPU(1024),
+          MakeUAV(compuav).Format(DXGI_FORMAT_R32G32B32A32_UINT).CreateClearCPU(1024), compuav,
+          zero, 0, NULL);
 
       ID3D12ResourcePtr bb = StartUsingBackbuffer(cmd, D3D12_RESOURCE_STATE_RENDER_TARGET);
 
       D3D12_CPU_DESCRIPTOR_HANDLE rtv =
           MakeRTV(bb).Format(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB).CreateCPU(0);
 
+      ClearRenderTargetView(cmd, rtv, {0.0f, 0.0f, 0.0f, 1.0f});
       pushMarker(cmd, "Multiple draws");
       for(int i = 0; i < 8; i++)
       {
-        ClearRenderTargetView(cmd, rtv, {0.0f, 0.0f, 0.0f, 1.0f});
-
         cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
         cmd->SetPipelineState(patchpso);
@@ -502,7 +560,7 @@ void main(uint3 gid : SV_GroupID)
         cmd->SetDescriptorHeaps(1, &m_CBVUAVSRV.GetInterfacePtr());
         cmd->SetGraphicsRootDescriptorTable(5, m_CBVUAVSRV->GetGPUDescriptorHandleForHeapStart());
 
-        RSSetViewport(cmd, {0.0f, 0.0f, (float)screenWidth, (float)screenHeight, 0.0f, 1.0f});
+        RSSetViewport(cmd, {viewXY.x, viewXY.y, sqSize, sqSize, 0.0f, 1.0f});
         RSSetScissorRect(cmd, {0, 0, screenWidth, screenHeight});
 
         OMSetRenderTargets(cmd, {rtv}, {});
@@ -510,6 +568,7 @@ void main(uint3 gid : SV_GroupID)
         cmd->SetGraphicsRoot32BitConstants(3, 4, baseConstData, 0);
 
         cmd->ExecuteIndirect(patchArgSig, 1, patchArgBuf, 0, NULL, 0);
+        NextTest();
       }
       popMarker(cmd);
 
@@ -532,7 +591,7 @@ void main(uint3 gid : SV_GroupID)
         cmd->SetGraphicsRootShaderResourceView(1, srv->GetGPUVirtualAddress() + 256);
         cmd->SetGraphicsRootUnorderedAccessView(2, uav->GetGPUVirtualAddress() + 256);
 
-        RSSetViewport(cmd, {0.0f, 0.0f, (float)screenWidth, (float)screenHeight, 0.0f, 1.0f});
+        RSSetViewport(cmd, {viewXY.x, viewXY.y, sqSize, sqSize, 0.0f, 1.0f});
         RSSetScissorRect(cmd, {0, 0, screenWidth, screenHeight});
 
         OMSetRenderTargets(cmd, {rtv}, {});
@@ -540,6 +599,7 @@ void main(uint3 gid : SV_GroupID)
         cmd->SetGraphicsRoot32BitConstants(3, 4, baseConstData, 0);
 
         cmd->ExecuteIndirect(patchArgSig2, 1, patchArgBuf2, 0, NULL, 0);
+        NextTest();
       }
 
       popMarker(cmd);
@@ -608,13 +668,14 @@ void main(uint3 gid : SV_GroupID)
         cmd->SetPipelineState(plainpso);
         cmd->SetGraphicsRootSignature(plainsig);
 
-        RSSetViewport(cmd, {0.0f, 0.0f, (float)screenWidth, (float)screenHeight, 0.0f, 1.0f});
+        RSSetViewport(cmd, {viewXY.x, viewXY.y, sqSize, sqSize, 0.0f, 1.0f});
         RSSetScissorRect(cmd, {0, 0, screenWidth, screenHeight});
 
         OMSetRenderTargets(cmd, {rtv}, {});
 
         cmd->ExecuteIndirect(plainArgSig, 8, customvbargs, 4096 * (sizeof(Vec4f)) + sizeof(Vec4u),
                              NULL, 0);
+        NextTest();
       }
       popMarker(cmd);
 
@@ -630,12 +691,13 @@ void main(uint3 gid : SV_GroupID)
         cmd->SetPipelineState(plainpso);
         cmd->SetGraphicsRootSignature(plainsig);
 
-        RSSetViewport(cmd, {0.0f, 0.0f, (float)screenWidth, (float)screenHeight, 0.0f, 1.0f});
+        RSSetViewport(cmd, {viewXY.x, viewXY.y, sqSize, sqSize, 0.0f, 1.0f});
         RSSetScissorRect(cmd, {0, 0, screenWidth, screenHeight});
 
         OMSetRenderTargets(cmd, {rtv}, {});
 
         cmd->ExecuteIndirect(plainArgSig, countDrawsInFullBuffer, fullargsDrawBuf, 0, NULL, 0);
+        NextTest();
       }
       popMarker(cmd);
 
@@ -648,12 +710,49 @@ void main(uint3 gid : SV_GroupID)
         cmd->SetDescriptorHeaps(1, &m_CBVUAVSRV.GetInterfacePtr());
         cmd->SetGraphicsRootDescriptorTable(5, m_CBVUAVSRV->GetGPUDescriptorHandleForHeapStart());
 
-        RSSetViewport(cmd, {0.0f, 0.0f, (float)screenWidth, (float)screenHeight, 0.0f, 1.0f});
+        RSSetViewport(cmd, {viewXY.x, viewXY.y, sqSize, sqSize, 0.0f, 1.0f});
         RSSetScissorRect(cmd, {0, 0, screenWidth, screenHeight});
 
         OMSetRenderTargets(cmd, {rtv}, {});
         cmd->SetGraphicsRoot32BitConstants(3, 4, baseConstData, 0);
         cmd->ExecuteIndirect(patchArgSig, countDrawsInFullBuffer, fullargsStateDrawBuf, 0, NULL, 0);
+        NextTest();
+      }
+      popMarker(cmd);
+
+      pushMarker(cmd, "Count Buffer Draws");
+      {
+        cmd->SetPipelineState(patchpso3);
+        cmd->SetGraphicsRootSignature(patchsig);
+        cmd->SetDescriptorHeaps(1, &m_CBVUAVSRV.GetInterfacePtr());
+        cmd->SetGraphicsRootDescriptorTable(5, m_CBVUAVSRV->GetGPUDescriptorHandleForHeapStart());
+        cmd->SetGraphicsRootConstantBufferView(0, cbv->GetGPUVirtualAddress() + 256);
+        cmd->SetGraphicsRootShaderResourceView(1, srv->GetGPUVirtualAddress() + 256);
+        cmd->SetGraphicsRootUnorderedAccessView(2, uav->GetGPUVirtualAddress() + 256);
+        D3D12_VERTEX_BUFFER_VIEW view;
+        view.BufferLocation = vb->GetGPUVirtualAddress();
+        view.SizeInBytes = sizeof(tris);
+        view.StrideInBytes = sizeof(A2V);
+        cmd->IASetVertexBuffers(0, 1, &view);
+
+        RSSetViewport(cmd, {viewXY.x, viewXY.y, sqSize, sqSize, 0.0f, 1.0f});
+        RSSetScissorRect(cmd, {0, 0, screenWidth, screenHeight});
+
+        OMSetRenderTargets(cmd, {rtv}, {});
+
+        cmd->SetGraphicsRoot32BitConstants(3, 4, baseConstData, 0);
+
+        setMarker(cmd, "MaxCount: 1024 CountBuf: 256");
+        cmd->ExecuteIndirect(plainArgSig, maxCountDraws, countSingleDrawsArgBuf, 0, countBuf, 4);
+        NextTest();
+        setMarker(cmd, "MaxCount: 1 CountBuf: 7");
+        RSSetViewport(cmd, {viewXY.x, viewXY.y, sqSize, sqSize, 0.0f, 1.0f});
+        cmd->ExecuteIndirect(plainArgSig, 1, countSingleDrawsArgBuf, 0, countBuf, 8);
+        NextTest();
+        setMarker(cmd, "MaxCount: 0 CountBuf: 11");
+        RSSetViewport(cmd, {viewXY.x, viewXY.y, sqSize, sqSize, 0.0f, 1.0f});
+        cmd->ExecuteIndirect(plainArgSig, 0, countSingleDrawsArgBuf, 0, countBuf, 12);
+        NextTest();
       }
       popMarker(cmd);
 
@@ -666,8 +765,13 @@ void main(uint3 gid : SV_GroupID)
         cmd->SetGraphicsRootConstantBufferView(0, cbv->GetGPUVirtualAddress() + 256);
         cmd->SetGraphicsRootShaderResourceView(1, srv->GetGPUVirtualAddress() + 256);
         cmd->SetGraphicsRootUnorderedAccessView(2, uav->GetGPUVirtualAddress() + 256);
+        D3D12_VERTEX_BUFFER_VIEW view;
+        view.BufferLocation = vb->GetGPUVirtualAddress();
+        view.SizeInBytes = sizeof(tris);
+        view.StrideInBytes = sizeof(A2V);
+        cmd->IASetVertexBuffers(0, 1, &view);
 
-        RSSetViewport(cmd, {0.0f, 0.0f, (float)screenWidth, (float)screenHeight, 0.0f, 1.0f});
+        RSSetViewport(cmd, {viewXY.x, viewXY.y, sqSize, sqSize, 0.0f, 1.0f});
         RSSetScissorRect(cmd, {0, 0, screenWidth, screenHeight});
 
         OMSetRenderTargets(cmd, {rtv}, {});
@@ -675,7 +779,10 @@ void main(uint3 gid : SV_GroupID)
         cmd->SetGraphicsRoot32BitConstants(3, 4, baseConstData, 0);
 
         cmd->ExecuteIndirect(plainArgSig, 1, patchArgBuf3, 0, NULL, 0);
+        NextTest();
+        RSSetViewport(cmd, {viewXY.x, viewXY.y, sqSize, sqSize, 0.0f, 1.0f});
         cmd->ExecuteIndirect(plainArgSig, 1, patchArgBuf3, 0, NULL, 0);
+        NextTest();
       }
       popMarker(cmd);
 
